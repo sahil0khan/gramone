@@ -1064,7 +1064,7 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
     .background-chakra svg{display:block;width:100%;height:100%;fill:none;stroke:#EEF0F8;stroke-width:3}
     .background-chakra .chakra-rim{stroke-width:5}
     .background-chakra .chakra-hub{fill:#EEF0F8;stroke:none}
-    .background-chakra.is-rotating{animation:background-chakra-spin 1.15s cubic-bezier(.2,.7,.2,1) both}
+    .background-chakra.is-rotating{animation:background-chakra-spin 4.5s cubic-bezier(.2,.7,.2,1) both}
     @keyframes background-chakra-spin{from{transform:translate(-50%,-50%) rotate(0deg)}to{transform:translate(-50%,-50%) rotate(360deg)}}
     nav,main,footer{position:relative;z-index:1}
     body{margin:0;background:transparent;color:var(--text);font-family:Inter,"Segoe UI",Arial,sans-serif;line-height:1.5;min-height:100vh;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
