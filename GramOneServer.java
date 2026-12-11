@@ -187,7 +187,7 @@ public class GramOneServer {
         } catch (SQLException error) {
             System.err.println("Account sign-in failed: " + error.getMessage());
             send(exchange, 503, "text/html; charset=UTF-8",
-                    loginPage(next, "Account service is temporarily unavailable. Please try again."));
+                    loginPage(next, "Wrong password or username."));
             return;
         } catch (GeneralSecurityException error) {
             System.err.println("Password verification failed: " + error.getMessage());
