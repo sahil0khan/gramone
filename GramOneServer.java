@@ -1059,7 +1059,14 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
   <style>
     :root{color-scheme:light;--saffron:#FF9933;--green:#138808;--green-hover:#0F6E06;--green-ink:#0D6A05;--green-soft:#E3F2E1;--navy:#000080;--navy-ink:#0C1B5E;--navy-soft:#E8EBF8;--saffron-soft:#FFF4E6;--saffron-line:#F5C98E;--bg:#FFFFFF;--surface:#FFFFFF;--surface-2:#FBFAF6;--line:#E2DCCD;--text:#111111;--muted:#4D5562;--danger:#B3261E;--shadow:0 1px 2px rgba(12,27,94,.06),0 8px 24px rgba(12,27,94,.07);--flag:linear-gradient(#FF9933 0 14px,#FFFFFF 14px calc(100% - 14px),#138808 calc(100% - 14px) 100%)}
     *{box-sizing:border-box}
-    html{background:#FFFFFF url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><g fill='none' stroke='%23EEF0F8' stroke-width='3'><circle cx='100' cy='100' r='72' stroke-width='5'/><circle cx='100' cy='100' r='14' fill='%23EEF0F8'/><path d='M100 100L100 28M100 100L118.6 30.5M100 100L136 37.6M100 100L150.9 49.1M100 100L162.4 64M100 100L169.5 81.4M100 100L172 100M100 100L169.5 118.6M100 100L162.4 136M100 100L150.9 150.9M100 100L136 162.4M100 100L118.6 169.5M100 100L100 172M100 100L81.4 169.5M100 100L64 162.4M100 100L49.1 150.9M100 100L37.6 136M100 100L30.5 118.6M100 100L28 100M100 100L30.5 81.4M100 100L37.6 64M100 100L49.1 49.1M100 100L64 37.6M100 100L81.4 30.5'/></g></svg>") center 45%/min(640px,110vw) no-repeat fixed;}
+    html{background:#FFFFFF;scroll-behavior:smooth}
+    .background-chakra{position:fixed;left:50%;top:45%;width:min(640px,110vw);aspect-ratio:1;z-index:0;pointer-events:none;transform:translate(-50%,-50%);transform-origin:center}
+    .background-chakra svg{display:block;width:100%;height:100%;fill:none;stroke:#EEF0F8;stroke-width:3}
+    .background-chakra .chakra-rim{stroke-width:5}
+    .background-chakra .chakra-hub{fill:#EEF0F8;stroke:none}
+    .background-chakra.is-rotating{animation:background-chakra-spin 1.15s cubic-bezier(.2,.7,.2,1) both}
+    @keyframes background-chakra-spin{from{transform:translate(-50%,-50%) rotate(0deg)}to{transform:translate(-50%,-50%) rotate(360deg)}}
+    nav,main,footer{position:relative;z-index:1}
     body{margin:0;background:transparent;color:var(--text);font-family:Inter,"Segoe UI",Arial,sans-serif;line-height:1.5;min-height:100vh;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
     :focus-visible{outline:3px solid var(--green);outline-offset:2px;border-radius:4px}
     nav{position:relative;background:var(--flag);box-shadow:0 2px 0 rgba(0,0,0,.04)}
@@ -1163,6 +1170,15 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
   </style>
 </head>
 <body>
+  <div class="background-chakra" id="backgroundChakra" aria-hidden="true">
+    <svg viewBox="0 0 200 200" focusable="false">
+      <g>
+        <circle class="chakra-rim" cx="100" cy="100" r="72"/>
+        <circle class="chakra-hub" cx="100" cy="100" r="14"/>
+        <path d="M100 100L100 28M100 100L118.6 30.5M100 100L136 37.6M100 100L150.9 49.1M100 100L162.4 64M100 100L169.5 81.4M100 100L172 100M100 100L169.5 118.6M100 100L162.4 136M100 100L150.9 150.9M100 100L136 162.4M100 100L118.6 169.5M100 100L100 172M100 100L81.4 169.5M100 100L64 162.4M100 100L49.1 150.9M100 100L37.6 136M100 100L30.5 118.6M100 100L28 100M100 100L30.5 81.4M100 100L37.6 64M100 100L49.1 49.1M100 100L64 37.6M100 100L81.4 30.5"/>
+      </g>
+    </svg>
+  </div>
   <div class="crowd" id="crowd" aria-hidden="true"></div>
   <nav><div class="nav-inner">
     <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>GramOne</span></a>
@@ -1171,6 +1187,27 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
   <main>__CONTENT__</main>
   <footer><div class="footer-inner">GramOne · Gram Panchayat services</div></footer>
   <script>__SCRIPT__</script>
+  <script>
+(function(){
+  var chakra=document.getElementById('backgroundChakra');
+  if(!chakra||!window.matchMedia||window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  var hovering=false;
+  function checkChakraHover(event){
+    var size=Math.min(640,window.innerWidth*1.1);
+    var dx=event.clientX-window.innerWidth/2;
+    var dy=event.clientY-window.innerHeight*0.45;
+    var inside=Math.hypot(dx,dy)<=size*0.37;
+    if(inside&&!hovering){
+      chakra.classList.remove('is-rotating');
+      void chakra.offsetWidth;
+      chakra.classList.add('is-rotating');
+    }
+    hovering=inside;
+  }
+  window.addEventListener('pointermove',checkChakraHover,{passive:true});
+  window.addEventListener('pointerleave',function(){hovering=false});
+})();
+  </script>
   <script>
 (function(){
   var box=document.getElementById('crowd');
