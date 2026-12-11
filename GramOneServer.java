@@ -45,8 +45,16 @@ public class GramOneServer {
     private static final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private static final CopyOnWriteArrayList<Complaint> complaints = new CopyOnWriteArrayList<>();
     private static final CopyOnWriteArrayList<Feedback> feedbackEntries = new CopyOnWriteArrayList<>();
+    private static final Map<String, List<String>> savedHistory = new ConcurrentHashMap<>();
+    private static final Map<String, ComplaintLocation> complaintLocations = new ConcurrentHashMap<>();
+    private static final List<String> MILESTONES = List.of("Registered", "Noticed", "Action taken", "Resolved");
 
     public static void main(String[] args) throws IOException {
+        try {
+            Class.forName("org.postgresql.Driver");
+        } catch (ClassNotFoundException error) {
+            System.err.println("PostgreSQL JDBC driver is missing from the classpath: " + error.getMessage());
+        }
         try {
             initializeAccountDatabase();
         } catch (SQLException error) {
@@ -62,6 +70,8 @@ public class GramOneServer {
         server.createContext("/api/complaints", GramOneServer::handleComplaints);
         server.createContext("/api/attachments", GramOneServer::handleAttachment);
         server.createContext("/api/feedback", GramOneServer::handleFeedback);
+        server.createContext("/api/history", GramOneServer::handleHistory);
+        server.createContext("/api/admin/complaints", GramOneServer::handleAdminStatus);
         server.setExecutor(Executors.newFixedThreadPool(8));
         server.start();
         System.out.println("GramOne is running at http://localhost:" + port);
@@ -83,7 +93,7 @@ public class GramOneServer {
                 }
                 html = loginPage(safeNext(param(exchange.getRequestURI().getRawQuery(), "next")));
             }
-            case "/file", "/track", "/feedback" -> {
+            case "/file", "/track", "/feedback", "/history" -> {
                 if (!authenticated) {
                     redirect(exchange, "/login?next=" + path);
                     return;
@@ -91,6 +101,7 @@ public class GramOneServer {
                 html = switch (path) {
                     case "/file" -> filePage();
                     case "/track" -> trackPage();
+                    case "/history" -> historyPage();
                     default -> feedbackPage();
                 };
             }
@@ -159,7 +170,7 @@ public class GramOneServer {
                 } else {
                     System.err.println("Account registration failed: " + error.getMessage());
                     send(exchange, 503, "text/html; charset=UTF-8",
-                            registerPage(next, "Account service is temporarily unavailable. Please try again."));
+                            registerPage(next, "Account could not be created because the database is not connected."));
                 }
             } catch (GeneralSecurityException error) {
                 System.err.println("Password hashing failed: " + error.getMessage());
@@ -288,8 +299,17 @@ public class GramOneServer {
             }
             String id = "GP-" + LocalDate.now().getYear() + "-" + String.format("%04d", 1000 + complaints.size() + (int)(Math.random() * 700));
             String date = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
-            Complaint complaint = new Complaint(id, title.trim(), category, ward, name.trim(), "Raised", date, attachment);
+            Complaint complaint = new Complaint(id, title.trim(), category, ward, name.trim(), "Registered", date, attachment);
+            Double latitude = parseCoordinate(form.fields.get("latitude"), -90, 90);
+            Double longitude = parseCoordinate(form.fields.get("longitude"), -180, 180);
+            String place = form.fields.get("location");
+            place = place == null ? "" : place.trim();
+            if (place.length() > 200) place = place.substring(0, 200);
+            if (latitude != null || !place.isEmpty()) {
+                complaintLocations.put(id, new ComplaintLocation(latitude, longitude, place));
+            }
             complaints.add(0, complaint);
+            saveToHistory(sessionUsername(exchange), id);
             send(exchange, 201, "application/json", "{\"success\":true,\"id\":\"" + id + "\"}");
             return;
         }
@@ -487,7 +507,7 @@ public class GramOneServer {
               .append("\"status\":\"").append(esc(c.status)).append("\",")
               .append("\"date\":\"").append(esc(c.date)).append("\",")
               .append("\"attachmentName\":").append(c.attachment == null ? "null" : "\"" + jsonEscape(c.attachment.filename) + "\"").append(',')
-              .append("\"attachmentUrl\":").append(c.attachment == null ? "null" : "\"/api/attachments/" + esc(c.id) + "/file\"").append('}');
+              .append("\"attachmentUrl\":").append(c.attachment == null ? "null" : "\"/api/attachments/" + esc(c.id) + "/file\"").append(",\"location\":").append(locationJson(c.id)).append('}');
         }
         return sb.append(']').toString();
     }
@@ -512,6 +532,7 @@ public class GramOneServer {
     private record Session(String username, long expiresAt) {}
     private record StoredFile(String filename, String contentType, byte[] data) {}
     private record MultipartForm(Map<String, String> fields, StoredFile file) {}
+    private record ComplaintLocation(Double lat, Double lng, String label) {}
     private static class PayloadTooLargeException extends IOException {}
 
     private static boolean hasSession(HttpExchange exchange) {
@@ -688,7 +709,7 @@ public class GramOneServer {
     }
 
     private static String safeNext(String next) {
-        if ("/file".equals(next) || "/track".equals(next) || "/feedback".equals(next)) return next;
+        if ("/file".equals(next) || "/track".equals(next) || "/feedback".equals(next) || "/history".equals(next)) return next;
         return "/";
     }
 
@@ -699,7 +720,7 @@ public class GramOneServer {
 
     private static String homePage(boolean authenticated) {
         String content = """
-<header class="page-heading"><span class="eyebrow">GRAM PANCHAYAT PORTAL</span><h1>Services</h1><p>Select a service to continue.</p></header>
+<header class="page-heading"><span class="eyebrow">GRAM PANCHAYAT PORTAL</span><h1>Services</h1><p>Choose what you need today.</p></header>
 <section class="service-grid">
   <a class="service-card" href="/file"><span class="service-number">01</span><h2>File complaint</h2><p>Submit an issue to your Gram Panchayat.</p><span class="card-arrow">Open service <b>→</b></span></a>
   <a class="service-card" href="/track"><span class="service-number">02</span><h2>Track complaint</h2><p>Check the latest status of a submitted complaint.</p><span class="card-arrow">Open service <b>→</b></span></a>
@@ -709,13 +730,165 @@ public class GramOneServer {
         return pageHtml("Services", content, "", authenticated);
     }
 
+    private static String sessionUsername(HttpExchange exchange) {
+        String cookieHeader = exchange.getRequestHeaders().getFirst("Cookie");
+        if (cookieHeader == null) return null;
+        for (String cookie : cookieHeader.split(";")) {
+            String[] parts = cookie.trim().split("=", 2);
+            if (parts.length == 2 && parts[0].equals("GRAMONE_SESSION")) {
+                Session session = sessions.get(parts[1]);
+                if (session == null || session.expiresAt <= System.currentTimeMillis()) return null;
+                return session.username;
+            }
+        }
+        return null;
+    }
+
+    private static Complaint findComplaint(String id) {
+        if (id == null) return null;
+        return complaints.stream().filter(item -> item.id.equalsIgnoreCase(id.trim())).findFirst().orElse(null);
+    }
+
+    private static void saveToHistory(String username, String complaintId) {
+        if (username == null || complaintId == null) return;
+        List<String> ids = savedHistory.computeIfAbsent(username, key -> new CopyOnWriteArrayList<>());
+        if (!ids.contains(complaintId)) ids.add(complaintId);
+    }
+
+    private static void handleHistory(HttpExchange exchange) throws IOException {
+        if (!requireSession(exchange)) return;
+        String username = sessionUsername(exchange);
+        List<String> ids = savedHistory.computeIfAbsent(username, key -> new CopyOnWriteArrayList<>());
+        String method = exchange.getRequestMethod();
+        if ("GET".equals(method)) {
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (String id : ids) {
+                Complaint complaint = findComplaint(id);
+                if (complaint == null) continue;
+                if (!first) sb.append(',');
+                first = false;
+                sb.append("{\"id\":\"").append(esc(complaint.id)).append("\",")
+                  .append("\"title\":\"").append(esc(complaint.title)).append("\",")
+                  .append("\"status\":\"").append(esc(complaint.status)).append("\",")
+                  .append("\"date\":\"").append(esc(complaint.date)).append("\"}");
+            }
+            send(exchange, 200, "application/json; charset=UTF-8", sb.append(']').toString());
+            return;
+        }
+        if ("POST".equals(method)) {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            Complaint complaint = findComplaint(json(body, "complaintId"));
+            if (complaint == null) {
+                send(exchange, 404, "application/json; charset=UTF-8", "{\"error\":\"No complaint found with that reference ID\"}");
+                return;
+            }
+            saveToHistory(username, complaint.id);
+            send(exchange, 201, "application/json", "{\"success\":true}");
+            return;
+        }
+        if ("DELETE".equals(method)) {
+            Complaint complaint = findComplaint(param(exchange.getRequestURI().getRawQuery(), "id"));
+            if (complaint != null) ids.remove(complaint.id);
+            send(exchange, 200, "application/json", "{\"success\":true}");
+            return;
+        }
+        send(exchange, 405, "text/plain", "Method Not Allowed");
+    }
+
+    private static String historyPage() {
+        String content = """
+<header class="page-heading"><span class="eyebrow">SAVED COMPLAINTS</span><h1>Saved complaints</h1><p>Complaints you chose to keep here, so you can check on them anytime.</p></header>
+<section class="form-card" id="historyList" aria-live="polite">Loading your saved complaints...</section>
+""";
+        String script = """
+function progressHtml(status){
+  const labels=['Complaint registered','Noticed','Action taken','Complaint resolved'];
+  const stage=Math.max(0,['Registered','Noticed','Action taken','Resolved'].indexOf(status));
+  return '<ol class="progress" aria-label="Complaint progress">'+labels.map((label,i)=>{
+    const cls=i<stage?'done':(i===stage?'current':'');
+    return '<li class="'+cls+'"><span class="dot">'+(i<stage?'&#10003;':(i+1))+'</span><span class="lbl">'+label+'</span></li>';
+  }).join('')+'</ol>';
+}
+async function loadHistory(){
+  const box=document.getElementById('historyList');
+  try{
+    const response=await fetch('/api/history');if(!response.ok)throw new Error('Unable to load saved complaints');
+    const items=await response.json();
+    box.innerHTML='';
+    if(items.length===0){box.innerHTML='<p class="result-card">You have not saved any complaints yet. Tick "Save this reference ID" when you file one.</p>';return}
+    items.forEach(item=>{
+      const row=document.createElement('div');row.className='history-row';
+      row.innerHTML='<div><strong></strong><small></small>'+progressHtml(item.status)+'</div><div class="history-actions"><a class="btn btn-primary" href="/track?id='+encodeURIComponent(item.id)+'">Track</a><button class="btn btn-ghost" type="button">Remove</button></div>';
+      row.querySelector('strong').textContent=item.id+' · '+item.title;
+      row.querySelector('small').textContent=item.status+' · Filed '+item.date;
+      row.querySelector('button').addEventListener('click',async()=>{await fetch('/api/history?id='+encodeURIComponent(item.id),{method:'DELETE'});loadHistory()});
+      box.appendChild(row);
+    });
+  }catch(error){box.textContent=error.message}
+}
+loadHistory();
+""";
+    return pageHtml("Saved complaints", content, script, true);
+}
+
+    private static void handleAdminStatus(HttpExchange exchange) throws IOException {
+        String expected = System.getenv("GRAMONE_ADMIN_TOKEN");
+        if (expected == null || expected.isBlank()) {
+            send(exchange, 404, "text/plain", "Not Found");
+            return;
+        }
+        String given = exchange.getRequestHeaders().getFirst("X-Admin-Token");
+        if (given == null || !MessageDigest.isEqual(given.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8))) {
+            send(exchange, 401, "application/json; charset=UTF-8", "{\"error\":\"Not allowed\"}");
+            return;
+        }
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            send(exchange, 405, "text/plain", "Method Not Allowed");
+            return;
+        }
+        String query = exchange.getRequestURI().getRawQuery();
+        Complaint complaint = findComplaint(param(query, "id"));
+        String status = param(query, "status");
+        if (complaint == null) {
+            send(exchange, 404, "application/json; charset=UTF-8", "{\"error\":\"No complaint found with that reference ID\"}");
+            return;
+        }
+        if (status == null || !MILESTONES.contains(status)) {
+            send(exchange, 400, "application/json; charset=UTF-8", "{\"error\":\"Status must be Registered, Noticed, Action taken or Resolved\"}");
+            return;
+        }
+        int index = complaints.indexOf(complaint);
+        complaints.set(index, new Complaint(complaint.id, complaint.title, complaint.category, complaint.ward,
+                complaint.name, status, complaint.date, complaint.attachment));
+        send(exchange, 200, "application/json", "{\"success\":true}");
+    }
+
+    private static Double parseCoordinate(String value, double min, double max) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            double number = Double.parseDouble(value.trim());
+            return number >= min && number <= max ? number : null;
+        } catch (NumberFormatException error) {
+            return null;
+        }
+    }
+
+    private static String locationJson(String complaintId) {
+        ComplaintLocation location = complaintLocations.get(complaintId);
+        if (location == null) return "null";
+        return "{\"lat\":" + (location.lat() == null ? "null" : location.lat())
+                + ",\"lng\":" + (location.lng() == null ? "null" : location.lng())
+                + ",\"label\":\"" + jsonEscape(location.label()) + "\"}";
+    }
+
     private static String loginPage(String next) {
         return loginPage(next, "");
     }
 
     private static String loginPage(String next, String error) {
         String content = """
-<header class="page-heading"><span class="eyebrow">ACCOUNT ACCESS</span><h1>Sign in</h1><p>Sign in to use GramOne services.</p></header>
+<header class="page-heading"><span class="eyebrow">ACCOUNT ACCESS</span><h1>Sign in</h1><p>Welcome back. Sign in to continue.</p></header>
 <form class="form-card login-card" method="post" action="/login">
   <input type="hidden" name="next" value="__NEXT__">
   <div class="field"><label for="identifier">Username or email</label><input id="identifier" name="identifier" required autocomplete="username" placeholder="Enter your username or email"></div>
@@ -734,7 +907,7 @@ public class GramOneServer {
 
     private static String registerPage(String next, String error) {
         String content = """
-<header class="page-heading"><span class="eyebrow">ACCOUNT ACCESS</span><h1>Create account</h1><p>Register to use GramOne services.</p></header>
+<header class="page-heading"><span class="eyebrow">ACCOUNT ACCESS</span><h1>Create account</h1><p>It only takes a minute to get started.</p></header>
 <form class="form-card login-card" method="post" action="/register">
   <input type="hidden" name="next" value="__NEXT__">
   <div class="field"><label for="fullName">Full name</label><input id="fullName" name="fullName" required maxlength="100" autocomplete="name" placeholder="Your full name"></div>
@@ -752,7 +925,7 @@ public class GramOneServer {
 
     private static String filePage() {
         String content = """
-<header class="page-heading"><span class="eyebrow">SERVICE 01</span><h1>File complaint</h1><p>Enter the issue details and submit your complaint.</p></header>
+<header class="page-heading"><span class="eyebrow">SERVICE 01</span><h1>File complaint</h1><p>Tell us what is wrong and where. We will take it from there.</p></header>
 <form class="form-card" id="complaintForm">
   <div class="field"><label for="title">Complaint title</label><input id="title" name="title" required maxlength="140" placeholder="Brief description of the issue"></div>
   <div class="form-grid">
@@ -762,13 +935,26 @@ public class GramOneServer {
   <div class="field"><label for="name">Your name</label><input id="name" name="name" required maxlength="100" placeholder="Full name"></div>
   <div class="field"><label for="details">Additional details</label><textarea id="details" name="details" maxlength="1000" placeholder="Location or other relevant details"></textarea></div>
   <div class="field"><label for="attachment">Attach a file <span class="optional">(optional)</span></label><input id="attachment" name="attachment" type="file" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf,.txt,image/jpeg,image/png,image/gif,image/webp,application/pdf,text/plain"><small class="field-hint">JPG, PNG, GIF, WEBP, PDF, or TXT · Up to 10 MB</small></div>
+  <div class="field"><label for="location">Location <span class="optional">(optional)</span></label><input id="location" name="location" maxlength="200" placeholder="Street, landmark or area"></div>
+  <div class="geo-row"><button class="btn btn-ghost" type="button" id="useLocation">Use my current location</button><span class="field-hint" id="geoStatus"></span></div>
+  <input type="hidden" id="latitude" name="latitude"><input type="hidden" id="longitude" name="longitude">
   <div class="form-actions"><button class="btn btn-primary" type="submit">Submit complaint</button></div>
   <p class="form-message" id="formMessage" role="status"></p>
 </form>
 """;
         String script = """
+document.getElementById('useLocation').addEventListener('click',()=>{
+  const status=document.getElementById('geoStatus');
+  if(!navigator.geolocation){status.textContent='Your browser cannot share your location. Type it in instead.';return}
+  status.textContent='Finding you...';
+  navigator.geolocation.getCurrentPosition(pos=>{
+    document.getElementById('latitude').value=pos.coords.latitude.toFixed(6);
+    document.getElementById('longitude').value=pos.coords.longitude.toFixed(6);
+    status.textContent='Location captured.';
+  },()=>{status.textContent='Could not get your location. Type it in instead.';},{enableHighAccuracy:true,timeout:10000});
+});
 document.getElementById('complaintForm').addEventListener('submit',async e=>{
-  e.preventDefault();const message=document.getElementById('formMessage');message.textContent='Submitting...';
+  e.preventDefault();const message=document.getElementById('formMessage');message.textContent='Sending your complaint...';
   const file=document.getElementById('attachment').files[0];
   if(file&&file.size>10*1024*1024){message.textContent='Attachment must be smaller than 10 MB';return}
   try{
@@ -783,31 +969,49 @@ document.getElementById('complaintForm').addEventListener('submit',async e=>{
 
     private static String trackPage() {
         String content = """
-<header class="page-heading"><span class="eyebrow">SERVICE 02</span><h1>Track complaint</h1><p>Enter the reference ID you received when filing your complaint.</p></header>
+<header class="page-heading"><span class="eyebrow">SERVICE 02</span><h1>Track complaint</h1><p>Paste the reference ID from your receipt to see where things stand.</p></header>
 <form class="form-card compact" id="trackForm">
   <div class="field"><label for="complaintId">Complaint reference ID</label><div class="input-action"><input id="complaintId" required placeholder="e.g. GP-2026-1042"><button class="btn btn-primary" type="submit">Track</button></div></div>
-  <section class="result-card" id="trackResult" aria-live="polite">Complaint status will appear here.</section>
+  <section class="result-card" id="trackResult" aria-live="polite">Your complaint status will show up here.</section>
 </form>
 """;
         String script = """
 document.getElementById('trackForm').addEventListener('submit',async e=>{
-  e.preventDefault();const id=document.getElementById('complaintId').value.trim();const box=document.getElementById('trackResult');box.textContent='Searching...';
+  e.preventDefault();const id=document.getElementById('complaintId').value.trim();const box=document.getElementById('trackResult');box.textContent='Looking it up...';
   try{
     const response=await fetch('/api/complaints');if(!response.ok)throw new Error('Unable to load complaints');
     const data=await response.json();const complaint=data.find(item=>item.id.toLowerCase()===id.toLowerCase());
     if(!complaint){box.textContent='No complaint found with that reference ID.';return}
     const attachment=complaint.attachmentUrl?'<p><a class="attachment-link" href="'+escapeHtml(complaint.attachmentUrl)+'">Download attachment: '+escapeHtml(complaint.attachmentName)+'</a></p>':'';
     box.innerHTML='<span class="status">'+escapeHtml(complaint.status)+'</span><h2>'+escapeHtml(complaint.title)+'</h2><p>'+escapeHtml(complaint.id)+' · '+escapeHtml(complaint.category)+' · '+escapeHtml(complaint.ward)+'</p><small>Filed '+escapeHtml(complaint.date)+'</small>'+attachment;
+    box.insertAdjacentHTML('beforeend',progressHtml(complaint.status));
+    box.insertAdjacentHTML('beforeend',locationHtml(complaint.location));
   }catch(error){box.textContent=error.message}
 });
 function escapeHtml(value){const node=document.createElement('span');node.textContent=value;return node.innerHTML}
+function progressHtml(status){
+  const labels=['Complaint registered','Noticed','Action taken','Complaint resolved'];
+  const stage=Math.max(0,['Registered','Noticed','Action taken','Resolved'].indexOf(status));
+  return '<ol class="progress" aria-label="Complaint progress">'+labels.map((label,i)=>{
+    const cls=i<stage?'done':(i===stage?'current':'');
+    return '<li class="'+cls+'"><span class="dot">'+(i<stage?'&#10003;':(i+1))+'</span><span class="lbl">'+label+'</span></li>';
+  }).join('')+'</ol>';
+}
+function locationHtml(loc){
+  if(!loc) return '';
+  const label=loc.label||'Shared location';
+  const map=(loc.lat!==null&&loc.lng!==null)?' · <a class="attachment-link" href="https://www.openstreetmap.org/?mlat='+loc.lat+'&mlon='+loc.lng+'#map=17/'+loc.lat+'/'+loc.lng+'" target="_blank" rel="noopener">View on map</a>':'';
+  return '<p class="loc-line">Location: '+escapeHtml(label)+map+'</p>';
+}
+const prefill=new URLSearchParams(location.search).get('id');
+if(prefill){document.getElementById('complaintId').value=prefill;document.getElementById('trackForm').requestSubmit();}
 """;
         return pageHtml("Track complaint", content, script, true);
     }
 
     private static String feedbackPage() {
         String content = """
-<header class="page-heading"><span class="eyebrow">SERVICE 03</span><h1>Complaint feedback</h1><p>Send feedback about a complaint or its resolution.</p></header>
+<header class="page-heading"><span class="eyebrow">SERVICE 03</span><h1>Complaint feedback</h1><p>Tell us how we handled your complaint. Honest feedback helps us do better.</p></header>
 <form class="form-card" id="feedbackForm">
   <div class="field"><label for="feedbackComplaintId">Complaint reference ID</label><input id="feedbackComplaintId" name="complaintId" required placeholder="e.g. GP-2026-1042"></div>
   <div class="field"><label for="rating">Your rating</label><select id="rating" name="rating" required><option value="">Select a rating</option><option value="5">5 - Excellent</option><option value="4">4 - Good</option><option value="3">3 - Fair</option><option value="2">2 - Poor</option><option value="1">1 - Very poor</option></select></div>
@@ -818,12 +1022,12 @@ function escapeHtml(value){const node=document.createElement('span');node.textCo
 """;
         String script = """
 document.getElementById('feedbackForm').addEventListener('submit',async e=>{
-  e.preventDefault();const message=document.getElementById('feedbackMessage');message.textContent='Sending...';
+  e.preventDefault();const message=document.getElementById('feedbackMessage');message.textContent='Sending your feedback...';
   const payload=Object.fromEntries(new FormData(e.target).entries());
   try{
     const response=await fetch('/api/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const result=await response.json();if(!response.ok)throw new Error(result.error||'Unable to send feedback');
-    message.textContent='Feedback submitted.';e.target.reset();
+    message.textContent='Thanks, we have received your feedback.';e.target.reset();
   }catch(error){message.textContent=error.message}
 });
 """;
@@ -837,6 +1041,7 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
             navLinks = navLink("Services", "/", currentPage)
                     + navLink("File complaint", "/file", currentPage)
                     + navLink("Track complaint", "/track", currentPage)
+                    + navLink("Saved complaints", "/history", currentPage)
                     + navLink("Complaint feedback", "/feedback", currentPage)
                     + "<a href=\"/logout\">Sign out</a>";
         } else {
@@ -854,8 +1059,8 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
   <style>
     :root{color-scheme:light;--saffron:#FF9933;--green:#138808;--green-hover:#0F6E06;--green-ink:#0D6A05;--green-soft:#E3F2E1;--navy:#000080;--navy-ink:#0C1B5E;--navy-soft:#E8EBF8;--saffron-soft:#FFF4E6;--saffron-line:#F5C98E;--bg:#FFFFFF;--surface:#FFFFFF;--surface-2:#FBFAF6;--line:#E2DCCD;--text:#111111;--muted:#4D5562;--danger:#B3261E;--shadow:0 1px 2px rgba(12,27,94,.06),0 8px 24px rgba(12,27,94,.07);--flag:linear-gradient(#FF9933 0 14px,#FFFFFF 14px calc(100% - 14px),#138808 calc(100% - 14px) 100%)}
     *{box-sizing:border-box}
-    html{background:#FFFFFF}
-    body{margin:0;background:#FFFFFF url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><g fill='none' stroke='%23EEF0F8' stroke-width='3'><circle cx='100' cy='100' r='72' stroke-width='5'/><circle cx='100' cy='100' r='14' fill='%23EEF0F8'/><path d='M100 100L100 28M100 100L118.6 30.5M100 100L136 37.6M100 100L150.9 49.1M100 100L162.4 64M100 100L169.5 81.4M100 100L172 100M100 100L169.5 118.6M100 100L162.4 136M100 100L150.9 150.9M100 100L136 162.4M100 100L118.6 169.5M100 100L100 172M100 100L81.4 169.5M100 100L64 162.4M100 100L49.1 150.9M100 100L37.6 136M100 100L30.5 118.6M100 100L28 100M100 100L30.5 81.4M100 100L37.6 64M100 100L49.1 49.1M100 100L64 37.6M100 100L81.4 30.5'/></g></svg>") center 45%/min(640px,110vw) no-repeat fixed;color:var(--text);font-family:Inter,"Segoe UI",Arial,sans-serif;line-height:1.5;min-height:100vh;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+    html{background:#FFFFFF url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><g fill='none' stroke='%23EEF0F8' stroke-width='3'><circle cx='100' cy='100' r='72' stroke-width='5'/><circle cx='100' cy='100' r='14' fill='%23EEF0F8'/><path d='M100 100L100 28M100 100L118.6 30.5M100 100L136 37.6M100 100L150.9 49.1M100 100L162.4 64M100 100L169.5 81.4M100 100L172 100M100 100L169.5 118.6M100 100L162.4 136M100 100L150.9 150.9M100 100L136 162.4M100 100L118.6 169.5M100 100L100 172M100 100L81.4 169.5M100 100L64 162.4M100 100L49.1 150.9M100 100L37.6 136M100 100L30.5 118.6M100 100L28 100M100 100L30.5 81.4M100 100L37.6 64M100 100L49.1 49.1M100 100L64 37.6M100 100L81.4 30.5'/></g></svg>") center 45%/min(640px,110vw) no-repeat fixed;}
+    body{margin:0;background:transparent;color:var(--text);font-family:Inter,"Segoe UI",Arial,sans-serif;line-height:1.5;min-height:100vh;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
     :focus-visible{outline:3px solid var(--green);outline-offset:2px;border-radius:4px}
     nav{position:relative;background:var(--flag);box-shadow:0 2px 0 rgba(0,0,0,.04)}
     .nav-inner{max-width:1080px;margin:auto;padding:30px 24px;display:flex;align-items:center;justify-content:space-between;gap:24px}
@@ -917,10 +1122,48 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
     .form-message{min-height:20px;margin:14px 0 0;color:var(--green-ink);font-size:14px;font-weight:600}
     footer{background:var(--flag);color:#000;font-size:12px}
     .footer-inner{max-width:1080px;margin:auto;padding:32px 24px;display:flex;justify-content:center;text-align:center;flex-wrap:wrap;gap:8px;font-weight:700;letter-spacing:.2px}
+    html{scroll-behavior:smooth}
+    body{font-size:clamp(15px,.94rem + .15vw,16px)}
+    main>*{animation:rise .55s cubic-bezier(.2,.7,.2,1) both}
+    main>*:nth-child(2){animation-delay:.06s}
+    main>*:nth-child(3){animation-delay:.12s}
+    main>*:nth-child(4){animation-delay:.18s}
+    .form-message:not(:empty),.login-error:not(:empty),.result-card{animation:rise .35s ease both}
+    .nav-links a{position:relative}
+    .nav-links a::after{content:"";position:absolute;left:14px;right:14px;bottom:4px;height:2px;border-radius:2px;background:var(--green);transform:scaleX(0);transform-origin:left;transition:transform .25s ease}
+    .nav-links a:hover::after,.nav-links a.active::after{transform:scaleX(1)}
+    .field input,.field select,.field textarea{transition:border-color .2s ease,box-shadow .2s ease,background-color .2s ease}
+    .btn-primary{transition:background-color .2s ease,transform .15s ease,box-shadow .2s ease}
+    .btn-primary:hover{box-shadow:0 6px 18px rgba(19,136,8,.3);transform:translateY(-1px)}
+    .service-card,.form-card,.result-card{transition:transform .25s ease,box-shadow .25s ease,border-color .25s ease}
+    .page-heading h1{letter-spacing:-.02em}
+    .page-heading p{text-wrap:pretty}
+    @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+    @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+    .check-row{margin:4px 0 20px}.check{display:flex;align-items:center;gap:10px;color:#000;font-size:14px;font-weight:600;cursor:pointer}.check input{width:18px;height:18px;accent-color:var(--green);margin:0}
+    .btn-ghost{background:transparent;color:#000;border:1px solid var(--line)}.btn-ghost:hover{background:var(--saffron-soft)}
+    .history-row{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:16px 0;border-bottom:1px solid var(--line)}.history-row:last-child{border-bottom:0}.history-row strong{display:block;color:var(--navy-ink);font-size:15px}.history-row small{color:var(--muted);font-size:13px}.history-actions{display:flex;gap:8px;flex:none}
+    .geo-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:-4px 0 20px}
+    .loc-line{margin:14px 0 0;color:var(--muted);font-size:13px}
+    .history-row>div:first-child{flex:1;min-width:0}
+    .progress{list-style:none;margin:20px 0 4px;padding:0;display:grid;grid-template-columns:repeat(4,1fr)}
+    .progress li{position:relative;text-align:center;font-size:12px;color:var(--muted);font-weight:600;line-height:1.3}
+    .progress li::before{content:"";position:absolute;top:13px;left:-50%;right:50%;height:3px;background:var(--line);z-index:0}
+    .progress li:first-child::before{display:none}
+    .progress li.done::before,.progress li.current::before{background:var(--green)}
+    .progress .dot{position:relative;z-index:1;display:grid;place-items:center;width:28px;height:28px;margin:0 auto 8px;border-radius:50%;background:#fff;border:2px solid var(--line);color:var(--muted);font-weight:800;font-size:12px}
+    .progress li.done .dot{background:var(--green);border-color:var(--green);color:#fff}
+    .progress li.current .dot{border-color:var(--saffron);box-shadow:0 0 0 4px var(--saffron-soft);color:#000}
+    .progress li.done{color:var(--green-ink)}.progress li.current{color:#000;font-weight:800}
+    .progress .lbl{display:block;padding:0 4px}
+    .crowd{position:fixed;inset:0;pointer-events:none;z-index:-1;overflow:hidden}
+    .figure{position:absolute;aspect-ratio:60/160;opacity:.28;transform-origin:50% 100%;will-change:transform}
+    .figure svg{display:block;width:100%;height:100%;fill:currentColor}
     @media(max-width:720px){.nav-inner{flex-direction:column;align-items:flex-start;gap:12px;padding:20px 16px}.nav-links{width:100%;overflow-x:auto;padding-bottom:2px}.nav-links a{white-space:nowrap;padding:8px 12px;font-size:12px}main{padding:36px 16px 60px}.service-grid{grid-template-columns:1fr}.service-card{min-height:auto}.form-card{padding:20px}.form-grid{grid-template-columns:1fr;gap:0}.input-action{flex-direction:column}.form-actions .btn,.input-action .btn{width:100%}}
   </style>
 </head>
 <body>
+  <div class="crowd" id="crowd" aria-hidden="true"></div>
   <nav><div class="nav-inner">
     <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>GramOne</span></a>
     <div class="nav-links">__NAV_LINKS__</div>
@@ -928,6 +1171,64 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
   <main>__CONTENT__</main>
   <footer><div class="footer-inner">GramOne · Gram Panchayat services</div></footer>
   <script>__SCRIPT__</script>
+  <script>
+(function(){
+  var box=document.getElementById('crowd');
+  if(!box||!window.requestAnimationFrame) return;
+  var SVG='<svg viewBox="0 0 60 160" aria-hidden="true"><circle cx="30" cy="16" r="13"/><path d="M20 34 L40 34 L43 96 L17 96 Z"/><path d="M19 36 L11 90 L17 92 L25 42 Z"/><path d="M41 36 L49 90 L43 92 L35 42 Z"/><path d="M18 94 L28 94 L27 159 L20 159 Z"/><path d="M32 94 L42 94 L40 159 L33 159 Z"/></svg>';
+  var palette=['#FF9933','#138808','#000080','#FFB366','#2BA84A','#4B4BC4'];
+  var reduce=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var narrow=window.innerWidth<720;
+  var count=narrow?12:24;
+  var cols=narrow?3:6, rows=Math.ceil(count/cols);
+  var figs=[];
+  for(var i=0;i<count;i++){
+    var el=document.createElement('div');
+    el.className='figure';
+    var col=i%cols, row=Math.floor(i/cols);
+    el.style.left=((col+0.15+Math.random()*0.7)/cols*100)+'%';
+    el.style.top=((row+0.15+Math.random()*0.7)/rows*100)+'%';
+    el.style.height=((narrow?6:8)+Math.random()*(narrow?4:5))+'vh';
+    el.style.color=palette[i%palette.length];
+    el.innerHTML=SVG;
+    box.appendChild(el);
+    figs.push({el:el,bx:0,by:0,rad:80,x:0,y:0,r:0,ph:Math.random()*6});
+  }
+  var mx=-9999,my=-9999;
+  function measure(){
+    figs.forEach(function(f){
+      f.el.style.transform='none';
+      var r=f.el.getBoundingClientRect();
+      f.bx=r.left+r.width/2; f.by=r.top+r.height/2;
+      f.rad=Math.max(90,r.height*0.9);
+    });
+  }
+  measure();
+  window.addEventListener('resize',measure);
+  window.addEventListener('load',measure);
+  window.addEventListener('pointermove',function(e){mx=e.clientX;my=e.clientY;},{passive:true});
+  document.addEventListener('pointerout',function(e){if(!e.relatedTarget){mx=-9999;my=-9999;}});
+  if(reduce) return;
+  var t0=performance.now();
+  function frame(now){
+    var t=now-t0;
+    for(var i=0;i<figs.length;i++){
+      var f=figs[i];
+      var dx=f.bx-mx, dy=f.by-my, d=Math.sqrt(dx*dx+dy*dy);
+      var tx=0,ty=0,tr=0;
+      if(d<f.rad){
+        var s=1-d/f.rad, side=dx>=0?1:-1;
+        tx=side*s*22; ty=-s*8; tr=side*s*4;
+      }
+      f.x+=(tx-f.x)*0.06; f.y+=(ty-f.y)*0.06; f.r+=(tr-f.r)*0.06;
+      var sway=Math.sin(t/1800+f.ph)*0.5;
+      f.el.style.transform='translate('+f.x.toFixed(1)+'px,'+f.y.toFixed(1)+'px) rotate('+(f.r+sway).toFixed(2)+'deg)';
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+  </script>
 </body>
 </html>
 """
@@ -944,6 +1245,7 @@ document.getElementById('feedbackForm').addEventListener('submit',async e=>{
 
     private static String activePage(String content) {
         if (content.contains("ACCOUNT ACCESS")) return content.contains("Create account") ? "/register" : "/login";
+        if (content.contains("SAVED COMPLAINTS")) return "/history";
         if (content.contains("SERVICE 01")) return "/file";
         if (content.contains("SERVICE 02")) return "/track";
         if (content.contains("SERVICE 03")) return "/feedback";
